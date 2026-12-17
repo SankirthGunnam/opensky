@@ -15,6 +15,9 @@ test("only Windows advertises and accepts these installed apps", () => {
     ["Microsoft Excel", "excel"],
     ["Word", "word"],
     ["Microsoft Teams", "teams"],
+    ["Paint", "paint"],
+    ["Microsoft Paint", "paint"],
+    ["MS Paint", "paint"],
     ["VS Code", "vscode"],
     ["Visual Studio Code", "vscode"],
   ]) {
@@ -98,6 +101,7 @@ test("Store apps require registration and launch only by their fixed identifier"
   for (const [name, id] of [
     ["whatsapp", "5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App"],
     ["teams", "MSTeams_8wekyb3d8bbwe!MSTeams"],
+    ["paint", "Microsoft.Paint_8wekyb3d8bbwe!App"],
   ]) {
     const exists = (path) => path === explorer;
     await openWindowsApp(name, {

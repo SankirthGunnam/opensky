@@ -76,5 +76,13 @@ function shortcut(text, platform) {
     };
   if (/^(?:take a |copy a )?screenshot$/.test(text))
     return { action: "copy_region", x: 0, y: 0, w: 1000, h: 1000 };
+  // Minimize every window with a shortcut. A click on each title bar is what
+  // makes Windows report that the pointer left its target.
+  if (
+    /^(?:minimi[sz]e) (?:all|every)(?: (?:of )?(?:the |my )?(?:open )?(?:apps?|applications?|windows?|programs?))?$/.test(
+      text,
+    )
+  )
+    return press(platform === "darwin" ? "primary+alt+m" : "meta+m");
 }
 module.exports = { shortcut };

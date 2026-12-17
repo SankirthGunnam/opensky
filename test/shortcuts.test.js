@@ -283,6 +283,9 @@ test("navigation, selection and formatting send chords supported by each platfor
     ["select to the end of the line", "shift+end", "primary+shift+right"],
     ["underline the selection", "primary+u"],
     ["bold selected text", "primary+b"],
+    ["minimize all apps", "meta+m", "primary+alt+m"],
+    ["minimise every window", "meta+m", "primary+alt+m"],
+    ["minimize all of my open applications", "meta+m", "primary+alt+m"],
     ["press the right arrow key", "right"],
     ["press primary+.", "primary+."],
     ["Please press primary+.", "primary+."],
@@ -302,6 +305,12 @@ test("navigation, selection and formatting send chords supported by each platfor
     }
   }
   assert.equal(local("tab 10"), undefined);
+  assert.equal(local("minimize chrome"), undefined);
+  assert.equal(local("minimize all apps and then open chrome"), undefined);
+  assert.deepEqual(local("Hey Opensky, can you minimize all apps?"), {
+    action: "press",
+    text: "meta+m",
+  });
 });
 test("pointer actions use the current location and literals preserve punctuation", () => {
   assert.deepEqual(local("Double click."), { action: "double_click" });

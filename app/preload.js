@@ -29,6 +29,7 @@ contextBridge.exposeInMainWorld("sky", {
         "automaticUpdates",
         "startAtLogin",
         "pointerMode",
+        "micShortcut",
         "account",
         "routerModels",
         "gatewayModels",

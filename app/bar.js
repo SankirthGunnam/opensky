@@ -365,6 +365,11 @@ sky.on("ui", async (name, data) => {
     case "focus":
       input.focus();
       break;
+    case "listen":
+      if (voice) return;
+      if (!$("settings").hidden) closeSettings();
+      beginVoice();
+      break;
     case "review":
       $("approval").hidden = !data;
       syncResponse();

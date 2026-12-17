@@ -46,9 +46,21 @@ function repeats(attempt, retry) {
     Math.abs(attempt.y - retry.y) < 5
   );
 }
+const targetChanged = "Paused · The target changed. Ask again.";
 const stale = () => {
-  throw Error("Paused · The target changed. Ask again.");
+  throw Error(targetChanged);
 };
+// A click that opens an app changes the screen by itself. That is not the
+// user taking over. Hand the new screen back to the model instead of pausing.
+function resumeAfterTargetChange(
+  error,
+  { resume = false, acted = false } = {},
+) {
+  if (!resume || error?.message !== targetChanged) return;
+  return acted
+    ? "The screen changed after the last action. Remaining actions were not sent. Inspect the new image and continue."
+    : "The screen changed before this action, so it was not sent. Inspect the new image and continue.";
+}
 
 class Guard {
   constructor({
@@ -269,4 +281,4 @@ class Guard {
       : changed;
   }
 }
-module.exports = { Guard, needsReview, mutates };
+module.exports = { Guard, needsReview, mutates, resumeAfterTargetChange };

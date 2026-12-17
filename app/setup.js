@@ -669,6 +669,7 @@ window.addEventListener("focus", () => {
   }
 });
 function closeSettings() {
+  if (capturingMic) sky.invoke("micShortcut", { cancel: true });
   generation++;
   $("settings").hidden = true;
   $("command").hidden = false;
@@ -692,6 +693,7 @@ async function openSettings(saved, reconnect = false) {
   $("settings").hidden = false;
   $("quitLabel").textContent = tr("Quit Opensky");
   $("shortcut").textContent = prefs.shortcut;
+  showMicShortcut();
   $("startAtLogin").checked = !!prefs.startAtLogin;
   $("startAtLogin").disabled =
     !prefs.startAtLoginAvailable || !!prefs.startAtLoginError;
@@ -832,6 +834,27 @@ $("checkUpdates").onclick = async () => {
     await sky.invoke("checkUpdates");
   } catch (e) {
     warning(message(e));
+  }
+};
+let capturingMic = false;
+function showMicShortcut() {
+  $("micShortcut").disabled = !!prefs?.gnome;
+  $("micShortcut").textContent = prefs?.gnome
+    ? prefs.shortcut
+    : prefs?.micShortcut || tr("Click to set");
+}
+$("micShortcut").onclick = async () => {
+  if (capturingMic || $("micShortcut").disabled) return;
+  capturingMic = true;
+  $("micShortcut").textContent = tr("Press shortcut…");
+  try {
+    const label = await sky.invoke("micShortcut", { capture: true });
+    if (prefs) prefs.micShortcut = label;
+  } catch (e) {
+    warning(message(e));
+  } finally {
+    capturingMic = false;
+    showMicShortcut();
   }
 };
 $("pointerMode").onchange = async () => {

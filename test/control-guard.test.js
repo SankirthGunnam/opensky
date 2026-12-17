@@ -1,7 +1,11 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { validate } = require("../app/commands");
-const { Guard, needsReview } = require("../app/controls/guard");
+const {
+  Guard,
+  needsReview,
+  resumeAfterTargetChange,
+} = require("../app/controls/guard");
 const { controlMap, hints, hit, cleanName } = require("../app/controls/map");
 const { Access } = require("../app/controls/platform");
 const { saveConfig, reviewModes } = require("../app/providers");
@@ -530,6 +534,23 @@ test("timeouts cancel a slow native request and discard its late result", async 
   assert.equal(await access.run("snapshot"), null);
 });
 
+test("a screen change from our own action lets the model continue", () => {
+  const changed = Error("Paused · The target changed. Ask again.");
+  const tookOver = Error("Paused · You took control");
+  assert.match(
+    resumeAfterTargetChange(changed, { resume: true }),
+    /was not sent/,
+  );
+  assert.match(
+    resumeAfterTargetChange(changed, { resume: true, acted: true }),
+    /Remaining actions were not sent/,
+  );
+  assert.equal(resumeAfterTargetChange(changed, { acted: true }), undefined);
+  assert.equal(
+    resumeAfterTargetChange(tookOver, { resume: true, acted: true }),
+    undefined,
+  );
+});
 test("open aliases resolve to listed programs and still run without review", () => {
   for (const text of ["Safari", "Google Chrome", "Finder", "System Settings"]) {
     const [step] = validate([{ action: "open", text }]);

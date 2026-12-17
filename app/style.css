@@ -256,13 +256,17 @@ header {
   font-weight: 650;
   letter-spacing: -0.6px;
 }
-kbd {
+kbd,
+#micShortcut {
   font: 12px system-ui;
   letter-spacing: 0;
   color: var(--muted);
   border: 1px solid var(--line);
   padding: 3px 7px;
   border-radius: 6px;
+}
+#micShortcut:disabled {
+  cursor: default;
 }
 label {
   display: block;

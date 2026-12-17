@@ -74,7 +74,11 @@ const { Updates } = require("./updates");
 const { permissions, requestMicrophone } = require("./permissions");
 const { compact, BarBounds } = require("./bar-bounds");
 const { Visibility, watchActiveWindow } = require("./visibility");
-const { Guard, needsReview } = require("./controls/guard");
+const {
+  Guard,
+  needsReview,
+  resumeAfterTargetChange,
+} = require("./controls/guard");
 const { Numbers, numberCommand } = require("./controls/numbers");
 const { platformAccess } = require("./controls/platform");
 const { pointTarget } = require("./controls/map");
@@ -96,6 +100,14 @@ const {
   alignWindowsPointer,
   typeWindowsText,
 } = require("./input-guard");
+const {
+  micAccelerator,
+  savedMicShortcut,
+  displayAccelerator,
+  acceptsMicShortcut,
+  showShortcuts,
+  micShortcutFallbacks,
+} = require("./mic-shortcut");
 const { language, translate } = require("./i18n");
 let locale = "en";
 const tr = (text, values) => translate(locale, text, values);
@@ -304,6 +316,157 @@ setupHandler("pointerMode", (_, mode) => {
   fs.writeFileSync(configPath, JSON.stringify(next), { mode: 0o600 });
   config = next;
 });
+let registeredMic = "";
+let showAccelerator = "";
+let showToggle = () => {};
+let shortcutCapture;
+function unregisterMic() {
+  if (!registeredMic) return;
+  globalShortcut.unregister(registeredMic);
+  registeredMic = "";
+}
+function registerMic(accelerator) {
+  unregisterMic();
+  if (!accelerator || driver.gnome || waylandOnly) return false;
+  if (showAccelerator && accelerator === showAccelerator) return false;
+  if (!globalShortcut.register(accelerator, onMicShortcut)) return false;
+  registeredMic = accelerator;
+  return true;
+}
+function currentMicShortcut() {
+  return savedMicShortcut(config.micShortcut);
+}
+function restoreShowShortcut() {
+  if (
+    showAccelerator &&
+    !globalShortcut.isRegistered(showAccelerator) &&
+    !driver.gnome &&
+    !waylandOnly
+  )
+    globalShortcut.register(showAccelerator, showToggle);
+}
+function engageMicShortcut() {
+  if (config.micShortcut === "" || driver.gnome || waylandOnly) return;
+  const choices = [currentMicShortcut(), ...micShortcutFallbacks];
+  const seen = new Set();
+  for (const accelerator of choices) {
+    if (!accelerator || seen.has(accelerator)) continue;
+    seen.add(accelerator);
+    if (!acceptsMicShortcut(accelerator) || !registerMic(accelerator)) continue;
+    if (accelerator !== config.micShortcut) {
+      const next = { ...config, micShortcut: accelerator };
+      fs.writeFileSync(configPath, JSON.stringify(next), { mode: 0o600 });
+      config = next;
+    }
+    return;
+  }
+}
+function suspendOurShortcuts() {
+  unregisterMic();
+  if (showAccelerator && globalShortcut.isRegistered(showAccelerator))
+    globalShortcut.unregister(showAccelerator);
+}
+function onMicShortcut() {
+  Promise.resolve()
+    .then(async () => {
+      if (!bar || bar.isDestroyed() || reviewing()) return;
+      if (shortcutCapture) return;
+      if (voice || busy) return stop();
+      if (!bar.isFocused()) await show();
+      if (!bar.isDestroyed()) ui("listen");
+    })
+    .catch((error) => status(tr(error.message)));
+}
+function endShortcutCapture(result) {
+  const capture = shortcutCapture;
+  if (!capture) return;
+  shortcutCapture = null;
+  bar?.webContents.removeListener("before-input-event", capture.onInput);
+  capture.done(result);
+}
+function capturePressedShortcut() {
+  if (shortcutCapture) return shortcutCapture.promise;
+  if (!bar || bar.isDestroyed())
+    throw Error("Open Opensky before setting a shortcut.");
+  suspendOurShortcuts();
+  let done;
+  const promise = new Promise((resolve) => (done = resolve));
+  const capture = {
+    promise,
+    done,
+    onInput(event, input) {
+      if (input.type !== "keyDown" || input.isAutoRepeat) return;
+      if (typeof input.code !== "string") return;
+      if (/^(Control|Alt|Shift|Meta)/.test(input.code)) return;
+      event.preventDefault();
+      if (input.code === "Escape") return endShortcutCapture({ resume: true });
+      if (input.code === "Backspace" || input.code === "Delete")
+        return endShortcutCapture({ clear: true });
+      endShortcutCapture({
+        ctrl: input.control,
+        alt: input.alt,
+        shift: input.shift,
+        meta: input.meta,
+        code: input.code,
+      });
+    },
+  };
+  shortcutCapture = capture;
+  bar.webContents.on("before-input-event", capture.onInput);
+  return promise;
+}
+function storeMicShortcut(accelerator) {
+  const previous = registeredMic;
+  unregisterMic();
+  if (accelerator && !registerMic(accelerator)) {
+    registerMic(previous);
+    restoreShowShortcut();
+    throw Error("That shortcut is already used by another app.");
+  }
+  restoreShowShortcut();
+  const next = { ...config, micShortcut: accelerator };
+  fs.writeFileSync(configPath, JSON.stringify(next), { mode: 0o600 });
+  config = next;
+  return displayAccelerator(accelerator);
+}
+setupHandler("micShortcut", async (_, request) => {
+  if (!request || typeof request !== "object")
+    throw Error("Choose a shortcut.");
+  if (driver.gnome || waylandOnly)
+    throw Error("Global shortcuts are not available in this session.");
+  if (request.cancel) {
+    endShortcutCapture({ resume: true });
+    restoreShowShortcut();
+    registerMic(currentMicShortcut());
+    return displayAccelerator(currentMicShortcut());
+  }
+  if (request.capture) {
+    const chosen = await capturePressedShortcut();
+    if (chosen.resume) {
+      restoreShowShortcut();
+      registerMic(currentMicShortcut());
+      return displayAccelerator(currentMicShortcut());
+    }
+    try {
+      return storeMicShortcut(chosen.clear ? "" : chosenAccelerator(chosen));
+    } catch (error) {
+      restoreShowShortcut();
+      registerMic(currentMicShortcut());
+      throw error;
+    }
+  }
+  throw Error("Choose a shortcut.");
+});
+function chosenAccelerator(request) {
+  const accelerator = micAccelerator(request);
+  if (showShortcuts.has(accelerator) || accelerator === showAccelerator)
+    throw Error("That shortcut shows Opensky.");
+  if (!accelerator || !acceptsMicShortcut(accelerator))
+    throw Error(
+      "Use Ctrl, Alt, or Win with another key. Function keys also work.",
+    );
+  return accelerator;
+}
 setupHandler("startAtLogin", (_, enabled) => {
   if (typeof enabled !== "boolean") throw Error("Choose on or off.");
   login.set(enabled);
@@ -346,6 +509,7 @@ function settings() {
     pointerMode: pointerMode(config.pointerMode),
     speed: config.speed || "",
     shortcut,
+    micShortcut: driver.gnome ? "" : displayAccelerator(currentMicShortcut()),
     startAtLogin: loginStatus.enabled,
     startAtLoginAvailable: loginStatus.available,
     startAtLoginError: loginStatus.error,
@@ -689,23 +853,23 @@ async function openProgram(name) {
   else await shell.openExternal(target);
 }
 let executing;
-async function act(steps, localOnly = false) {
+async function act(steps, localOnly = false, resolveStep, resume = false) {
   validate(steps);
-  return runBatch(steps, localOnly);
+  return runBatch(steps, localOnly, resolveStep, resume);
 }
 // A workflow resolves names as the desktop changes. Keep ownership of the
 // desktop and the expected pointer for the entire sequence, including waits.
-async function runBatch(steps, localOnly, resolveStep) {
+async function runBatch(steps, localOnly, resolveStep, resume = false) {
   if (executing === epoch || reviewing())
     throw Error("Paused · Another action is pending.");
   const token = (executing = epoch);
   try {
-    return await execute(steps, localOnly, resolveStep);
+    return await execute(steps, localOnly, resolveStep, resume);
   } finally {
     if (executing === token) executing = undefined;
   }
 }
-async function execute(steps, localOnly, resolveStep) {
+async function execute(steps, localOnly, resolveStep, resume = false) {
   disarm();
   if (!localOnly) shortcuts.reset();
   const token = epoch;
@@ -728,191 +892,203 @@ async function execute(steps, localOnly, resolveStep) {
     return current;
   };
   for (const [index, step] of steps.entries()) {
-    let s = step;
-    if (resolveStep) {
-      await check();
-      s = await resolveStep(step, check);
-      await check();
-      if (!s) continue;
-      validate([s]);
-    }
-    const a = s.action;
-    if (token !== epoch) throw Error("Cancelled");
-    const pointerInput = a.includes("click") || a === "scroll";
-    let observed;
-    if (!["label", "line", "box", "open", "record"].includes(a))
-      observed = await check();
-    status(tr(a.replaceAll("_", " ") + "…"));
-    // Approval may move the pointer. Preserve the original destination for
-    // model clicks that omitted a position. Explicit built-in commands keep
-    // their existing behavior, including the local scroll shortcut.
-    if (!localOnly && a.includes("click") && s.x == null) {
-      const x = ((last.x - bounds.x) * 1000) / bounds.width,
-        y = ((last.y - bounds.y) * 1000) / bounds.height;
-      if (!(x >= 0 && y >= 0 && x < 1000 && y < 1000))
-        throw Error("Pointer outside the primary display.");
-      s = { ...s, x, y };
-    }
-    const before = localOnly
-      ? {}
-      : await guard.before(s, check, { requireReview: !!resolveStep });
-    if (token !== epoch) throw Error("Cancelled");
-    const verify = async () => {
-      if (localOnly) return;
+    try {
+      let s = step;
+      if (resolveStep) {
+        await check();
+        s = await resolveStep(step, check);
+        await check();
+        if (!s) continue;
+        validate([s]);
+      }
+      const a = s.action;
       if (token !== epoch) throw Error("Cancelled");
-      const feedback = await guard.after(s, index < steps.length - 1);
-      if (feedback) result = [result, feedback].filter(Boolean).join(" ");
-    };
-    if (before.pressed) {
-      await delay(55);
-      await verify();
-      if (guard.unverified) break;
-      continue;
-    }
-    if (["label", "box", "line"].includes(a)) {
-      mark(s);
-      continue;
-    }
-    if (a === "copy_region") {
-      const data = await media("crop", s);
-      await check();
-      const prefix = "data:image/png;base64,";
-      if (!data.startsWith(prefix)) throw Error("Expected a PNG screenshot");
-      const image = new Blob(
-        [Buffer.from(data.slice(prefix.length), "base64")],
-        {
-          type: "image/png",
-        },
-      );
-      await clipboard.write([new ClipboardItem({ "image/png": image })]);
-      result = localOnly ? tr("Screenshot copied") : "Screenshot copied";
-      continue;
-    }
-    if (a === "record") {
-      const data = await media("record", s.seconds);
-      if (token !== epoch) return;
-      const file = path.join(
-        app.getPath("videos"),
-        "Opensky-" + Date.now() + ".webm",
-      );
-      await fs.promises.writeFile(file, Buffer.from(data));
-      result = localOnly
-        ? tr("Saved {file}", { file })
-        : "Saved " + path.basename(file);
-      continue;
-    }
-    if (a === "open") {
-      await openProgram(s.text);
-      if (!localOnly) await delay(220);
-      await verify();
-      if (guard.unverified) break;
-      continue;
-    }
-    if (a === "wait") {
-      await delay(400);
-      continue;
-    }
-    if (mac && !systemPreferences.isTrustedAccessibilityClient(false))
-      throw Error("Allow Accessibility in Settings to control apps.");
-    if (s.x != null && (a === "move" || pointerInput)) {
-      const p = {
-        x:
-          bounds.x +
-          Math.min(bounds.width - 1, Math.round((s.x * bounds.width) / 1000)),
-        y:
-          bounds.y +
-          Math.min(bounds.height - 1, Math.round((s.y * bounds.height) / 1000)),
+      const pointerInput = a.includes("click") || a === "scroll";
+      let observed;
+      if (!["label", "line", "box", "open", "record"].includes(a))
+        observed = await check();
+      status(tr(a.replaceAll("_", " ") + "…"));
+      // Approval may move the pointer. Preserve the original destination for
+      // model clicks that omitted a position. Explicit built-in commands keep
+      // their existing behavior, including the local scroll shortcut.
+      if (!localOnly && a.includes("click") && s.x == null) {
+        const x = ((last.x - bounds.x) * 1000) / bounds.width,
+          y = ((last.y - bounds.y) * 1000) / bounds.height;
+        if (!(x >= 0 && y >= 0 && x < 1000 && y < 1000))
+          throw Error("Pointer outside the primary display.");
+        s = { ...s, x, y };
+      }
+      const before = localOnly
+        ? {}
+        : await guard.before(s, check, { requireReview: !!resolveStep });
+      if (token !== epoch) throw Error("Cancelled");
+      const verify = async () => {
+        if (localOnly) return;
+        if (token !== epoch) throw Error("Cancelled");
+        const feedback = await guard.after(s, index < steps.length - 1);
+        if (feedback) result = [result, feedback].filter(Boolean).join(" ");
       };
-      const start = last;
-      const frames = config.slow ? 16 : 1;
-      for (let i = 1; i <= frames; i++) {
+      if (before.pressed) {
+        await delay(55);
+        await verify();
+        if (guard.unverified) break;
+        continue;
+      }
+      if (["label", "box", "line"].includes(a)) {
+        mark(s);
+        continue;
+      }
+      if (a === "copy_region") {
+        const data = await media("crop", s);
         await check();
-        last = {
-          x: Math.round(start.x + ((p.x - start.x) * i) / frames),
-          y: Math.round(start.y + ((p.y - start.y) * i) / frames),
-        };
-        await driver.move(
-          mac || compositor ? last : screen.dipToScreenPoint(last),
+        const prefix = "data:image/png;base64,";
+        if (!data.startsWith(prefix)) throw Error("Expected a PNG screenshot");
+        const image = new Blob(
+          [Buffer.from(data.slice(prefix.length), "base64")],
+          {
+            type: "image/png",
+          },
         );
-        if (frames > 1) await delay(12);
+        await clipboard.write([new ClipboardItem({ "image/png": image })]);
+        result = localOnly ? tr("Screenshot copied") : "Screenshot copied";
+        continue;
       }
-      if (a.includes("click")) await delay(15);
-      if (
-        a.includes("click") ||
-        (a === "scroll" && process.platform === "win32")
-      )
-        observed = await check();
-    }
-    if (pointerInput) {
-      if (visibility.park(last)) {
-        await delay(35);
-        observed = await check();
+      if (a === "record") {
+        const data = await media("record", s.seconds);
+        if (token !== epoch) return;
+        const file = path.join(
+          app.getPath("videos"),
+          "Opensky-" + Date.now() + ".webm",
+        );
+        await fs.promises.writeFile(file, Buffer.from(data));
+        result = localOnly
+          ? tr("Saved {file}", { file })
+          : "Saved " + path.basename(file);
+        continue;
       }
-      if (process.platform === "win32")
-        alignWindowsPointer(last, observed, screen, driver.move, mode);
-    }
-    if (a.includes("click")) {
-      if (!localOnly) {
-        await guard.recheck(before, s);
-        const current = await check();
-        if (process.platform === "win32")
-          alignWindowsPointer(last, current, screen, driver.move, mode);
+      if (a === "open") {
+        await openProgram(s.text);
+        if (!localOnly) await delay(220);
+        await verify();
+        if (guard.unverified) break;
+        continue;
       }
-      await driver.click(
-        last,
-        a === "right_click" ? "right" : "left",
-        a === "double_click" ? 2 : 1,
-      );
-    }
-    if (a === "scroll") {
-      await check();
-      await driver.scroll(s.dy);
-    }
-    if (a === "press") {
-      // Otherwise our global stop shortcut intercepts Escape before it
-      // reaches the active app (e.g. leaving a text box in Excalidraw).
-      const sendEscape =
-        s.text.trim().toLowerCase() === "escape" &&
-        globalShortcut.isRegistered("Escape");
-      if (sendEscape) globalShortcut.unregister("Escape");
-      try {
-        await driver.press(s.text);
-      } finally {
-        if (sendEscape && token === epoch && (busy || voice)) watchEscape();
+      if (a === "wait") {
+        await delay(400);
+        continue;
       }
-    }
-    if (a === "type" && driver.gnome && !(await driver.typable(s.text)))
-      // Terminals paste from the selection, other apps from the clipboard.
-      await paste(s.text, {
-        places: [clipboard, clipboard.selection],
-        ClipboardItem,
-        signal,
-        beforeSend: async () => {
-          await delay(60);
+      if (mac && !systemPreferences.isTrustedAccessibilityClient(false))
+        throw Error("Allow Accessibility in Settings to control apps.");
+      if (s.x != null && (a === "move" || pointerInput)) {
+        const p = {
+          x:
+            bounds.x +
+            Math.min(bounds.width - 1, Math.round((s.x * bounds.width) / 1000)),
+          y:
+            bounds.y +
+            Math.min(
+              bounds.height - 1,
+              Math.round((s.y * bounds.height) / 1000),
+            ),
+        };
+        const start = last;
+        const frames = config.slow ? 16 : 1;
+        for (let i = 1; i <= frames; i++) {
           await check();
-        },
-        send: async () => {
-          await driver.paste();
-          await delay(250);
-        },
-      });
-    else if (a === "type" && process.platform === "win32")
-      await typeWindowsText(s.text, driver, check, (ms) => {
-        if (!localOnly && token === epoch) live?.typingPause?.(ms);
-        return delay(ms);
-      });
-    else if (a === "type") {
-      for (const chunk of linux && !driver.gnome
-        ? [s.text]
-        : s.text.match(/.{1,60}/gsu)) {
-        await check();
-        await driver.type(chunk);
-        await delay(12);
+          last = {
+            x: Math.round(start.x + ((p.x - start.x) * i) / frames),
+            y: Math.round(start.y + ((p.y - start.y) * i) / frames),
+          };
+          await driver.move(
+            mac || compositor ? last : screen.dipToScreenPoint(last),
+          );
+          if (frames > 1) await delay(12);
+        }
+        if (a.includes("click")) await delay(15);
+        if (
+          a.includes("click") ||
+          (a === "scroll" && process.platform === "win32")
+        )
+          observed = await check();
       }
+      if (pointerInput) {
+        if (visibility.park(last)) {
+          await delay(35);
+          observed = await check();
+        }
+        if (process.platform === "win32")
+          alignWindowsPointer(last, observed, screen, driver.move, mode);
+      }
+      if (a.includes("click")) {
+        if (!localOnly) {
+          await guard.recheck(before, s);
+          const current = await check();
+          if (process.platform === "win32")
+            alignWindowsPointer(last, current, screen, driver.move, mode);
+        }
+        await driver.click(
+          last,
+          a === "right_click" ? "right" : "left",
+          a === "double_click" ? 2 : 1,
+        );
+      }
+      if (a === "scroll") {
+        await check();
+        await driver.scroll(s.dy);
+      }
+      if (a === "press") {
+        // Otherwise our global stop shortcut intercepts Escape before it
+        // reaches the active app (e.g. leaving a text box in Excalidraw).
+        const sendEscape =
+          s.text.trim().toLowerCase() === "escape" &&
+          globalShortcut.isRegistered("Escape");
+        if (sendEscape) globalShortcut.unregister("Escape");
+        try {
+          await driver.press(s.text);
+        } finally {
+          if (sendEscape && token === epoch && (busy || voice)) watchEscape();
+        }
+      }
+      if (a === "type" && driver.gnome && !(await driver.typable(s.text)))
+        // Terminals paste from the selection, other apps from the clipboard.
+        await paste(s.text, {
+          places: [clipboard, clipboard.selection],
+          ClipboardItem,
+          signal,
+          beforeSend: async () => {
+            await delay(60);
+            await check();
+          },
+          send: async () => {
+            await driver.paste();
+            await delay(250);
+          },
+        });
+      else if (a === "type" && process.platform === "win32")
+        await typeWindowsText(s.text, driver, check, (ms) => {
+          if (!localOnly && token === epoch) live?.typingPause?.(ms);
+          return delay(ms);
+        });
+      else if (a === "type") {
+        for (const chunk of linux && !driver.gnome
+          ? [s.text]
+          : s.text.match(/.{1,60}/gsu)) {
+          await check();
+          await driver.type(chunk);
+          await delay(12);
+        }
+      }
+      if (!localOnly) await delay(config.slow ? 250 : 55);
+      await verify();
+      if (guard.unverified) break;
+    } catch (error) {
+      const next = resumeAfterTargetChange(error, {
+        resume,
+        acted: index > 0,
+      });
+      if (!next) throw error;
+      return [result, next].filter(Boolean).join(" ");
     }
-    if (!localOnly) await delay(config.slow ? 250 : 55);
-    await verify();
-    if (guard.unverified) break;
   }
   return result;
 }
@@ -992,7 +1168,12 @@ function connect() {
       numbers.clear();
     },
     act: (steps, localOnly) =>
-      act(steps, !!localOnly && !steps.some((s) => needsReview(s))),
+      act(
+        steps,
+        !!localOnly && !steps.some((s) => needsReview(s)),
+        undefined,
+        true,
+      ),
     done: finish,
     preview: () => visibility?.restore(),
     error: (message) => {
@@ -1181,6 +1362,14 @@ ipcMain.handle("voice", async (_, automatic = false) => {
     bar.hide();
     if (requested !== epoch || bar.isDestroyed()) return;
     bar.showInactive();
+    for (
+      let i = 0;
+      i < 8 && target && (bar.isFocused() || driver.active() !== target);
+      i++
+    ) {
+      if (requested !== epoch || bar.isDestroyed()) return;
+      await delay(30);
+    }
     if (!target || bar.isFocused() || driver.active() !== target) {
       stop(tr("Paused · Focus the intended window and try voice again."));
       return;
@@ -1519,6 +1708,7 @@ else
     };
     // XWayland only sees keys while one of its own windows has focus, so a
     // shortcut registered here would look set up and then do nothing.
+    showToggle = toggle;
     shortcut =
       driver.gnome || waylandOnly
         ? tr("Tray only")
@@ -1527,6 +1717,13 @@ else
           : globalShortcut.register("Alt+Space", toggle)
             ? "Alt + Space"
             : tr("Tray only");
+    showAccelerator =
+      shortcut === "Ctrl + Space"
+        ? "Control+Space"
+        : shortcut === "Alt + Space"
+          ? "Alt+Space"
+          : "";
+    engageMicShortcut();
     tray = new Tray(
       nativeImage
         .createFromPath(path.join(__dirname, "../assets/tray.png"))
